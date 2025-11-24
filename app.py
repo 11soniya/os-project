@@ -7,7 +7,7 @@ Secure File Management System - Full Stack (Single File)
 - Features:
   - Registration, Login
   - Password hashing (PBKDF2-HMAC-SHA256 + salt)
-  - Two-factor auth (OTP)
+  - Two-factor auth (TOTP with authenticator app + QR)
   - File encryption (Fernet)
   - Access control + sharing
   - Threat detection:
@@ -22,14 +22,15 @@ import hashlib
 import secrets
 import string
 import time
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from datetime import datetime
+import io
 
-from flask import Flask, request, jsonify, make_response
+from flask import Flask, request, jsonify, make_response, send_file
 
 from cryptography.fernet import Fernet
+
+import pyotp
+import qrcode
 
 # ---------------------------------------------------------------------
 # Config
@@ -47,16 +48,8 @@ SUSPICIOUS_PATTERNS = [
     "format c:", "keylogger"
 ]
 
-# Email Configuration (Update with your SMTP settings)
-SMTP_SERVER = "smtp.gmail.com"  # Change to your SMTP server
-SMTP_PORT = 587
-SMTP_EMAIL = "your_email@gmail.com"  # Change to your email
-SMTP_PASSWORD = "your_app_password"  # Change to your app password
-EMAIL_ENABLED = False  # Set to True when you configure email settings
-
-# In-memory for sessions and OTP
+# In-memory for sessions
 SESSIONS = {}     # token -> {username, created_at}
-PENDING_OTPS = {} # username -> {otp, created_at, valid_for}
 
 app = Flask(__name__)
 
@@ -79,16 +72,6 @@ def save_json(path, data):
         json.dump(data, f, indent=4)
 
 
-def ensure_environment():
-    os.makedirs(STORAGE_DIR, exist_ok=True)
-    if not os.path.exists(USER_DB_FILE):
-        save_json(USER_DB_FILE, {})
-    if not os.path.exists(FILE_DB_FILE):
-        save_json(FILE_DB_FILE, {})
-    if not os.exists(KEY_FILE):
-        pass  # (We'll fix this below)
-
-# Fix: correct os.path.exists usage
 def ensure_environment():
     os.makedirs(STORAGE_DIR, exist_ok=True)
     if not os.path.exists(USER_DB_FILE):
@@ -129,57 +112,6 @@ def verify_password(password: str, salt: str, stored_hash: str) -> bool:
     return secrets.compare_digest(new_hash, stored_hash)
 
 
-def generate_otp(length: int = 6) -> str:
-    digits = string.digits
-    return "".join(secrets.choice(digits) for _ in range(length))
-
-
-def send_otp_email(recipient_email: str, otp: str, username: str) -> bool:
-    """
-    Send OTP via email using SMTP.
-    Returns True if email was sent successfully, False otherwise.
-    """
-    if not EMAIL_ENABLED:
-        print(f"[Email Disabled] OTP for {username}: {otp}")
-        return False
-    
-    try:
-        # Create message
-        msg = MIMEMultipart()
-        msg['From'] = SMTP_EMAIL
-        msg['To'] = recipient_email
-        msg['Subject'] = "Your OTP for Secure File Management System"
-        
-        body = f"""
-        Hello {username},
-        
-        Your One-Time Password (OTP) for login is: {otp}
-        
-        This OTP is valid for 2 minutes.
-        
-        If you did not request this OTP, please ignore this email.
-        
-        Best regards,
-        Secure File Management System
-        """
-        
-        msg.attach(MIMEText(body, 'plain'))
-        
-        # Connect to SMTP server and send email
-        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
-        server.starttls()
-        server.login(SMTP_EMAIL, SMTP_PASSWORD)
-        server.send_message(msg)
-        server.quit()
-        
-        print(f"[Email Sent] OTP sent to {recipient_email}")
-        return True
-        
-    except Exception as e:
-        print(f"[Email Error] Failed to send OTP: {str(e)}")
-        return False
-
-
 def create_session(username: str) -> str:
     token = base64.urlsafe_b64encode(os.urandom(24)).decode("utf-8").rstrip("=")
     SESSIONS[token] = {
@@ -196,7 +128,6 @@ def get_user_by_token(token: str):
     if not info:
         return None
     return info["username"]
-
 
 # ---------------------------------------------------------------------
 # Threat detection
@@ -266,7 +197,7 @@ def save_files(files):
     save_json(FILE_DB_FILE, files)
 
 # ---------------------------------------------------------------------
-# API: Auth
+# API: Auth + TOTP 2FA
 # ---------------------------------------------------------------------
 
 @app.post("/api/register")
@@ -284,15 +215,59 @@ def api_register():
         return jsonify({"status": "error", "message": "Username already exists"}), 400
 
     salt, pwd_hash = hash_password(password)
+
+    # Generate a TOTP secret for this user
+    totp_secret = pyotp.random_base32()
+
     users[username] = {
         "salt": salt,
         "password_hash": pwd_hash,
         "email": email,
         "role": "user",
-        "created_at": now_str()
+        "created_at": now_str(),
+        "totp_secret": totp_secret
     }
     save_users(users)
-    return jsonify({"status": "ok", "message": "User registered successfully"})
+
+    return jsonify({
+        "status": "ok",
+        "message": "User registered successfully. Scan the QR code to set up your authenticator app."
+    })
+
+
+@app.get("/api/totp-qr")
+def api_totp_qr():
+    """
+    Return a PNG QR code for the given username's TOTP secret.
+    NOTE: For a production system you should restrict who can call this.
+    """
+    username = (request.args.get("username") or "").strip()
+    if not username:
+        return jsonify({"status": "error", "message": "Username required"}), 400
+
+    users = load_users()
+    user = users.get(username)
+    if not user:
+        return jsonify({"status": "error", "message": "User not found"}), 404
+
+    secret = user.get("totp_secret")
+    if not secret:
+        # If for some reason missing, create one and save
+        secret = pyotp.random_base32()
+        user["totp_secret"] = secret
+        users[username] = user
+        save_users(users)
+
+    # Build otpauth URI
+    issuer_name = "SecureFileManagement"
+    uri = pyotp.totp.TOTP(secret).provisioning_uri(name=username, issuer_name=issuer_name)
+
+    # Generate QR PNG in memory
+    img = qrcode.make(uri)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return send_file(buf, mimetype="image/png")
 
 
 @app.post("/api/login")
@@ -312,26 +287,11 @@ def api_login():
     if not verify_password(password, user["salt"], user["password_hash"]):
         return jsonify({"status": "error", "message": "Incorrect password"}), 400
 
-    # Generate OTP and store in memory
-    otp = generate_otp()
-    PENDING_OTPS[username] = {
-        "otp": otp,
-        "created_at": time.time(),
-        "valid_for": 120  # seconds
-    }
-
-    # Send OTP via email
-    user_email = user.get("email", "N/A")
-    email_sent = send_otp_email(user_email, otp, username)
-    
-    # For demo, we return OTP in response so you can see it.
-    # In production, remove debug_otp from response.
+    # Password correct -> ask for TOTP code from authenticator app
     return jsonify({
         "status": "otp_required",
-        "message": f"OTP sent to {user_email}. Please check your email." if email_sent else f"OTP generated for {user_email}. (Email disabled)",
-        "debug_otp": otp,  # Remove this in production
-        "email": user_email,
-        "email_sent": email_sent
+        "message": "Enter the 6-digit code from your authenticator app.",
+        "username": username
     })
 
 
@@ -344,19 +304,22 @@ def api_verify_otp():
     if not username or not otp_input:
         return jsonify({"status": "error", "message": "Username and OTP required"}), 400
 
-    record = PENDING_OTPS.get(username)
-    if not record:
-        return jsonify({"status": "error", "message": "No OTP pending for this user"}), 400
+    users = load_users()
+    user = users.get(username)
+    if not user:
+        return jsonify({"status": "error", "message": "User not found"}), 404
 
-    if time.time() - record["created_at"] > record["valid_for"]:
-        del PENDING_OTPS[username]
-        return jsonify({"status": "error", "message": "OTP expired"}), 400
+    secret = user.get("totp_secret")
+    if not secret:
+        return jsonify({"status": "error", "message": "TOTP not configured for this user"}), 400
 
-    if not secrets.compare_digest(otp_input, record["otp"]):
-        return jsonify({"status": "error", "message": "Incorrect OTP"}), 400
+    totp = pyotp.TOTP(secret)
 
-    # Success: delete OTP and create session
-    del PENDING_OTPS[username]
+    # valid_window=1 allows codes from neighboring 30s window to reduce clock issues
+    if not totp.verify(otp_input, valid_window=1):
+        return jsonify({"status": "error", "message": "Incorrect or expired code"}), 400
+
+    # Success: create session
     token = create_session(username)
     return jsonify({
         "status": "ok",
@@ -690,6 +653,13 @@ INDEX_HTML = """
         input[type="file"]:hover {
             background: #e3f2fd;
         }
+        #qr-image {
+            margin-top: 12px;
+            max-width: 200px;
+            border-radius: 8px;
+            background: #00000040;
+            padding: 8px;
+        }
     </style>
 </head>
 <body>
@@ -708,8 +678,8 @@ INDEX_HTML = """
     <!-- OTP -->
     <div id="otp-box" class="card">
         <h2>Two-Factor Authentication</h2>
-        <p>Enter the OTP sent to your registered contact.</p>
-        <input type="text" id="otp-input" placeholder="Enter OTP">
+        <p>Open your authenticator app (Google Authenticator, Authy, etc.) and enter the 6-digit code.</p>
+        <input type="text" id="otp-input" placeholder="Enter 6-digit code">
         <button onclick="verifyOtp()">Verify OTP</button>
         <p class="msg" id="otp-debug"></p>
         <button class="back" onclick="showLogin()">Back</button>
@@ -725,6 +695,7 @@ INDEX_HTML = """
         <button onclick="registerUser()">Register</button>
         <p>Already have an account? <span class="link" onclick="showLogin()">Login</span></p>
         <div id="reg-msg" class="msg"></div>
+        <div id="reg-qr-container"></div>
     </div>
 
     <!-- Dashboard -->
@@ -804,6 +775,8 @@ function clearMsgs() {
         const el = document.getElementById(id);
         if (el) el.textContent = "";
     });
+    const qrContainer = document.getElementById("reg-qr-container");
+    if (qrContainer) qrContainer.innerHTML = "";
 }
 
 // Register
@@ -824,7 +797,13 @@ function registerUser() {
     }).then(r => r.json()).then(data => {
         if (data.status === "ok") {
             document.getElementById("reg-msg").textContent = data.message;
-            setTimeout(showLogin, 800);
+
+            // Show QR code for this username so user can scan it in their authenticator app
+            const qrDiv = document.getElementById("reg-qr-container");
+            qrDiv.innerHTML = `
+                <p>Scan this QR code in your authenticator app, then go to Login and use the 6-digit codes generated there.</p>
+                <img id="qr-image" src="/api/totp-qr?username=${encodeURIComponent(u)}" alt="TOTP QR Code">
+            `;
         } else {
             document.getElementById("reg-msg").textContent = data.message || "Error";
         }
@@ -850,8 +829,8 @@ function login() {
     }).then(r => r.json()).then(data => {
         if (data.status === "otp_required") {
             pendingUser = u;
-            const emailInfo = data.email ? " (Sent to: " + data.email + ")" : "";
-            document.getElementById("otp-debug").textContent = "Demo OTP" + emailInfo + ": " + (data.debug_otp || "");
+            document.getElementById("otp-debug").textContent =
+                "Enter the current 6-digit code from your authenticator app for user: " + u;
             showOtpBox();
         } else {
             document.getElementById("login-msg").textContent = data.message || "Login failed.";
